@@ -1,0 +1,219 @@
+name: Build GamaERP Suporte (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rendezvous_server:
+        description: "Servidor ID/Relay (ex.: 192.168.1.68 ou remoto.gamaerp.com.br)"
+        required: true
+        default: "192.168.1.68"
+        type: string
+      rs_pub_key:
+        description: "Chave pública do servidor (id_ed25519.pub)"
+        required: true
+        default: "erg4xNBNEX3hg0LL7jnzePAl7dz1EfqPMEihE+wnFmE="
+        type: string
+      app_name:
+        description: "Nome interno do aplicativo (sem espaços, usado no protocolo URL)"
+        required: true
+        default: "GamaERPSuporte"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SCITER_RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: true
+
+  build-RustDeskTempTopMostWindow:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  build-windows-x64:
+    name: GamaERP Suporte (Windows x86_64)
+    needs: [build-RustDeskTempTopMostWindow, generate-bridge]
+    runs-on: windows-2022
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Patch GamaERP server, public key and app name
+        shell: python
+        env:
+          GAMA_SERVER: ${{ inputs.rendezvous_server }}
+          GAMA_KEY: ${{ inputs.rs_pub_key }}
+          GAMA_APP_NAME: ${{ inputs.app_name }}
+        run: |
+          import os, re, pathlib
+
+          server = os.environ["GAMA_SERVER"].strip()
+          key = os.environ["GAMA_KEY"].strip()
+          app_name = os.environ["GAMA_APP_NAME"].strip()
+
+          cfg = pathlib.Path("libs/hbb_common/src/config.rs")
+          text = cfg.read_text(encoding="utf-8")
+
+          text, n1 = re.subn(
+              r'pub static ref APP_NAME: RwLock<String> = RwLock::new\("RustDesk"\.to_owned\(\)\);',
+              f'pub static ref APP_NAME: RwLock<String> = RwLock::new("{app_name}".to_owned());',
+              text,
+              count=1,
+          )
+          text, n2 = re.subn(
+              r'pub const RENDEZVOUS_SERVERS: &\[&str\] = &\[[^\]]*\];',
+              f'pub const RENDEZVOUS_SERVERS: &[&str] = &["{server}"];',
+              text,
+              count=1,
+          )
+          text, n3 = re.subn(
+              r'pub const RS_PUB_KEY: &str = "[^"]*";',
+              f'pub const RS_PUB_KEY: &str = "{key}";',
+              text,
+              count=1,
+          )
+
+          assert n1 == 1 and n2 == 1 and n3 == 1, f"Patch failed: n1={n1}, n2={n2}, n3={n3}"
+          cfg.write_text(text, encoding="utf-8")
+          print(f"Patched config.rs -> APP_NAME={app_name}, SERVER={server}")
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Ensure unzip is available for Flutter
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+            echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with RustDesk custom Flutter engine
+        run: |
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/* C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch Flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Save vcpkg binary cache
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Build GamaERP Suporte
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+      - name: Find Runner.res
+        continue-on-error: true
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res")
+          if [ "$runner_res" != "" ]; then
+            cp "$runner_res" ./libs/portable/Runner.res
+          fi
+
+      - name: Download RustDeskTempTopMostWindow artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: topmostwindow-artifacts-x64
+          path: "./rustdesk"
+
+      - name: Pack single portable/installer executable
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mkdir -p ./dist
+          mv ./target/release/rustdesk-portable-packer.exe ./dist/GamaERP-Suporte-x86_64.exe
+
+      - name: Upload GamaERP-Suporte-x86_64.exe
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: GamaERP-Suporte-Windows-x64
+          path: ./dist/GamaERP-Suporte-x86_64.exe
+          retention-days: 30
+          if-no-files-found: error
