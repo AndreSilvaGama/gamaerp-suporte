@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       rendezvous_server:
-        description: "Servidor ID/Relay (ex.: 192.168.1.68 ou remoto.gamaerp.com.br)"
+        description: "Servidor ID/Relay (ex.: suporte.gamaerp.com.br)"
         required: true
-        default: "192.168.1.68"
+        default: "suporte.gamaerp.com.br"
         type: string
       rs_pub_key:
         description: "Chave pública do servidor (id_ed25519.pub)"
         required: true
-        default: "erg4xNBNEX3hg0LL7jnzePAl7dz1EfqPMEihE+wnFmE="
+        default: "k688RTxuCdPHGGX8T6BErLj+ldjWl6GLERmBbkEAbYk="
         type: string
       app_name:
         description: "Nome interno do aplicativo (sem espaços, usado no protocolo URL)"
@@ -202,10 +202,12 @@ jobs:
       - name: Pack single portable/installer executable
         shell: bash
         run: |
+          APP_NAME="${{ inputs.app_name }}"
+          mv "./rustdesk/rustdesk.exe" "./rustdesk/${APP_NAME}.exe"
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/${APP_NAME}.exe"
           popd
           mkdir -p ./dist
           mv ./target/release/rustdesk-portable-packer.exe ./dist/GamaERP-Suporte-x86_64.exe
